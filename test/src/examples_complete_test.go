@@ -16,7 +16,7 @@ import (
 
 func cleanup(t *testing.T, terraformOptions *terraform.Options, tempTestFolder string) {
 	terraform.Destroy(t, terraformOptions)
-	os.RemoveAll(tempTestFolder)
+	_ = os.RemoveAll(tempTestFolder)
 }
 
 // Test the Terraform module in examples/complete using Terratest.
@@ -577,11 +577,47 @@ func TestExamplesCompleteWithWebsiteRedirectAll(t *testing.T) {
 
 	// Run `terraform outputAll` to get a map of the output variable, avoiding an error if the output is not found
 	output := terraform.OutputAll(t, terraformOptions)
-	expectedS3BucketId := "eg-test-s3-test-website-" + attributes[0]
+	expectedS3BucketId := "eg-test-s3-test-redirect-" + attributes[0]
 	// Verify we're getting back the outputs we expect
 	assert.Equal(t, expectedS3BucketId, output["bucket_id"])
-	assert.Contains(t, output["bucket_website_endpoint"], "eg-test-s3-test-website-"+attributes[0])
+	assert.Contains(t, output["bucket_website_endpoint"], "eg-test-s3-test-redirect-"+attributes[0])
 	assert.NotEmpty(t, output["bucket_website_domain"])
+}
+
+func TestExamplesCompleteWithIntelligentTiering(t *testing.T) {
+	t.Parallel()
+	randID := strings.ToLower(random.UniqueId())
+	attributes := []string{randID}
+
+	rootFolder := "../../"
+	terraformFolderRelativeToRoot := "examples/complete"
+	varFiles := []string{"intelligent-tiering.us-east-2.tfvars"}
+
+	tempTestFolder := testStructure.CopyTerraformFolderToTemp(t, rootFolder, terraformFolderRelativeToRoot)
+
+	terraformOptions := &terraform.Options{
+		TerraformDir: tempTestFolder,
+		Upgrade:      true,
+		VarFiles:     varFiles,
+		Vars: map[string]interface{}{
+			"attributes": attributes,
+		},
+	}
+
+	defer cleanup(t, terraformOptions, tempTestFolder)
+
+	terraform.InitAndApply(t, terraformOptions)
+
+	s3BucketId := terraform.Output(t, terraformOptions, "bucket_id")
+
+	expectedS3BucketId := "eg-test-s3-tiering-test-" + attributes[0]
+	assert.Equal(t, expectedS3BucketId, s3BucketId)
+
+	// Re-apply to verify idempotency
+	results := terraform.Apply(t, terraformOptions)
+	re := regexp.MustCompile(`Resources: [^.]+\.`)
+	match := re.FindString(results)
+	assert.Equal(t, "Resources: 0 added, 0 changed, 0 destroyed.", match, "Re-applying the same configuration should not change any resources")
 }
 
 func TestExamplesCompleteDisabled(t *testing.T) {
@@ -620,5 +656,4 @@ func TestExamplesCompleteDisabled(t *testing.T) {
 	assert.Empty(t, output["user_name"], "When disabled, module should have no outputs.")
 	assert.Empty(t, output["bucket_id"], "When disabled, module should have no outputs.")
 	assert.Empty(t, output["replication_bucket_id"], "When disabled, module should have no outputs.")
-
 }

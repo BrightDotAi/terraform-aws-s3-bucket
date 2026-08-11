@@ -1,14 +1,19 @@
 locals {
-  enabled   = module.this.enabled
-  partition = join("", data.aws_partition.current.*.partition)
+  enabled               = module.this.enabled
+  partition             = join("", data.aws_partition.current[*].partition)
+  directory_bucket_name = var.create_s3_directory_bucket ? "${local.bucket_name}-${var.availability_zone_id}" : ""
 
-  object_lock_enabled           = local.enabled && var.object_lock_configuration != null
+  object_lock_enabled           = local.enabled && (var.object_lock_enabled || var.object_lock_configuration != null)
   replication_enabled           = local.enabled && var.s3_replication_enabled
   versioning_enabled            = local.enabled && var.versioning_enabled
   transfer_acceleration_enabled = local.enabled && var.transfer_acceleration_enabled
 
+  # Remember, everything has to work with enabled == false,
+  # so we cannot use coalesce() because it errors if all its arguments are empty,
+  # and we cannot use one() because it returns null, which does not work in templates and lists.
   bucket_name = var.bucket_name != null && var.bucket_name != "" ? var.bucket_name : module.this.id
-  bucket_arn  = "arn:${local.partition}:s3:::${join("", aws_s3_bucket.default.*.id)}"
+  bucket_id   = join("", aws_s3_bucket.default[*].id)
+  bucket_arn  = "arn:${local.partition}:s3:::${local.bucket_id}"
 
   acl_grants = var.grants == null ? [] : flatten(
     [
@@ -27,15 +32,10 @@ data "aws_partition" "current" { count = local.enabled ? 1 : 0 }
 data "aws_canonical_user_id" "default" { count = local.enabled ? 1 : 0 }
 
 resource "aws_s3_bucket" "default" {
-  #bridgecrew:skip=BC_AWS_S3_13:Skipping `Enable S3 Bucket Logging` because we do not have good defaults
-  #bridgecrew:skip=CKV_AWS_52:Skipping `Ensure S3 bucket has MFA delete enabled` due to issue in terraform (https://github.com/hashicorp/terraform-provider-aws/issues/629).
-  #bridgecrew:skip=BC_AWS_S3_16:Skipping `Ensure S3 bucket versioning is enabled` because dynamic blocks are not supported by checkov
-  #bridgecrew:skip=BC_AWS_S3_14:Skipping `Ensure all data stored in the S3 bucket is securely encrypted at rest` because that is now enforced automatically by AWS
-  #bridgecrew:skip=BC_AWS_GENERAL_56:Skipping `Ensure that S3 buckets are encrypted with KMS by default` because we do not agree that this is required
-  #bridgecrew:skip=BC_AWS_GENERAL_72:We do not agree that cross-region replication must be enabled
-  count         = local.enabled ? 1 : 0
-  bucket        = local.bucket_name
-  force_destroy = var.force_destroy
+  count            = local.enabled ? 1 : 0
+  bucket           = local.bucket_name
+  bucket_namespace = var.bucket_namespace
+  force_destroy    = var.force_destroy
 
   object_lock_enabled = local.object_lock_enabled
 
@@ -43,37 +43,50 @@ resource "aws_s3_bucket" "default" {
 }
 
 resource "aws_s3_bucket_accelerate_configuration" "default" {
-  count  = local.transfer_acceleration_enabled ? 1 : 0
-  bucket = join("", aws_s3_bucket.default.*.id)
+  count = local.transfer_acceleration_enabled ? 1 : 0
+
+  bucket = local.bucket_id
   status = "Enabled"
 }
 
 # Ensure the resource exists to track drift, even if the feature is disabled
 resource "aws_s3_bucket_versioning" "default" {
-  count  = local.enabled ? 1 : 0
-  bucket = join("", aws_s3_bucket.default.*.id)
+  count = local.enabled ? 1 : 0
+
+  bucket                = local.bucket_id
+  expected_bucket_owner = var.expected_bucket_owner
 
   versioning_configuration {
     status = local.versioning_enabled ? "Enabled" : "Suspended"
   }
 }
 
-resource "aws_s3_bucket_logging" "default" {
-  count  = local.enabled && var.logging != null ? 1 : 0
-  bucket = join("", aws_s3_bucket.default.*.id)
+moved {
+  from = aws_s3_bucket_logging.default[0]
+  to   = aws_s3_bucket_logging.default["enabled"]
+}
 
-  target_bucket = var.logging["bucket_name"]
-  target_prefix = var.logging["prefix"]
+resource "aws_s3_bucket_logging" "default" {
+  for_each = toset(local.enabled && length(var.logging) > 0 ? ["enabled"] : [])
+
+  bucket                = local.bucket_id
+  expected_bucket_owner = var.expected_bucket_owner
+
+  target_bucket = var.logging[0]["bucket_name"]
+  target_prefix = var.logging[0]["prefix"]
 }
 
 # https://docs.aws.amazon.com/AmazonS3/latest/dev/bucket-encryption.html
 # https://www.terraform.io/docs/providers/aws/r/s3_bucket.html#enable-default-server-side-encryption
 resource "aws_s3_bucket_server_side_encryption_configuration" "default" {
-  count  = local.enabled ? 1 : 0
-  bucket = join("", aws_s3_bucket.default.*.id)
+  count = local.enabled ? 1 : 0
+
+  bucket                = local.bucket_id
+  expected_bucket_owner = var.expected_bucket_owner
 
   rule {
-    bucket_key_enabled = var.bucket_key_enabled
+    bucket_key_enabled       = var.bucket_key_enabled
+    blocked_encryption_types = var.blocked_encryption_types
 
     apply_server_side_encryption_by_default {
       sse_algorithm     = var.sse_algorithm
@@ -83,8 +96,9 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "default" {
 }
 
 resource "aws_s3_bucket_website_configuration" "default" {
-  count  = local.enabled && (try(length(var.website_configuration), 0) > 0) ? 1 : 0
-  bucket = join("", aws_s3_bucket.default.*.id)
+  count = local.enabled && (try(length(var.website_configuration), 0) > 0) ? 1 : 0
+
+  bucket = local.bucket_id
 
   dynamic "index_document" {
     for_each = try(length(var.website_configuration[0].index_document), 0) > 0 ? [true] : []
@@ -126,8 +140,9 @@ resource "aws_s3_bucket_website_configuration" "default" {
 // The "redirect_all_requests_to" block is mutually exclusive with all other blocks,
 // any trying to switch from one to the other will cause a conflict.
 resource "aws_s3_bucket_website_configuration" "redirect" {
-  count  = local.enabled && (try(length(var.website_redirect_all_requests_to), 0) > 0) ? 1 : 0
-  bucket = join("", aws_s3_bucket.default.*.id)
+  count = local.enabled && (try(length(var.website_redirect_all_requests_to), 0) > 0) ? 1 : 0
+
+  bucket = local.bucket_id
 
   redirect_all_requests_to {
     host_name = var.website_redirect_all_requests_to[0].host_name
@@ -135,16 +150,16 @@ resource "aws_s3_bucket_website_configuration" "redirect" {
   }
 }
 
-
 resource "aws_s3_bucket_cors_configuration" "default" {
   count = local.enabled && try(length(var.cors_configuration), 0) > 0 ? 1 : 0
 
-  bucket = join("", aws_s3_bucket.default.*.id)
+  bucket = local.bucket_id
 
   dynamic "cors_rule" {
     for_each = var.cors_configuration
 
     content {
+      id              = cors_rule.value.id
       allowed_headers = cors_rule.value.allowed_headers
       allowed_methods = cors_rule.value.allowed_methods
       allowed_origins = cors_rule.value.allowed_origins
@@ -155,8 +170,10 @@ resource "aws_s3_bucket_cors_configuration" "default" {
 }
 
 resource "aws_s3_bucket_acl" "default" {
-  count  = local.enabled && var.s3_object_ownership != "BucketOwnerEnforced" ? 1 : 0
-  bucket = join("", aws_s3_bucket.default.*.id)
+  count = local.enabled && var.s3_object_ownership != "BucketOwnerEnforced" ? 1 : 0
+
+  bucket                = local.bucket_id
+  expected_bucket_owner = var.expected_bucket_owner
 
   # Conflicts with access_control_policy so this is enabled if no grants
   acl = try(length(local.acl_grants), 0) == 0 ? var.acl : null
@@ -179,7 +196,7 @@ resource "aws_s3_bucket_acl" "default" {
       }
 
       owner {
-        id = join("", data.aws_canonical_user_id.default.*.id)
+        id = one(data.aws_canonical_user_id.default[*].id)
       }
     }
   }
@@ -189,7 +206,7 @@ resource "aws_s3_bucket_acl" "default" {
 resource "aws_s3_bucket_replication_configuration" "default" {
   count = local.replication_enabled ? 1 : 0
 
-  bucket = join("", aws_s3_bucket.default.*.id)
+  bucket = local.bucket_id
   role   = aws_iam_role.replication[0].arn
 
   dynamic "rule" {
@@ -207,47 +224,59 @@ resource "aws_s3_bucket_replication_configuration" "default" {
 
       # This is only relevant when "filter" is used
       delete_marker_replication {
-        status = try(rule.value.delete_marker_replication_status, "Disabled")
+        status = try(rule.value.delete_marker_replication.status, try(rule.value.delete_marker_replication_status, "Disabled"))
       }
 
       destination {
         # Prefer newer system of specifying bucket in rule, but maintain backward compatibility with
         # s3_replica_bucket_arn to specify single destination for all rules
-        bucket        = try(length(rule.value.destination_bucket), 0) > 0 ? rule.value.destination_bucket : var.s3_replica_bucket_arn
-        storage_class = try(rule.value.destination.storage_class, "STANDARD")
+        bucket        = coalesce(rule.value.destination.bucket, rule.value.destination_bucket, var.s3_replica_bucket_arn)
+        storage_class = rule.value.destination.storage_class
 
         dynamic "encryption_configuration" {
-          for_each = try(rule.value.destination.replica_kms_key_id, null) != null ? [1] : []
+          for_each = try(
+            [rule.value.destination.encryption_configuration.replica_kms_key_id],
+            compact([try(rule.value.destination.replica_kms_key_id, "")]),
+            []
+          )
 
           content {
-            replica_kms_key_id = try(rule.value.destination.replica_kms_key_id, null)
+            replica_kms_key_id = encryption_configuration.value
           }
         }
 
-        account = try(rule.value.destination.account_id, null)
+        account = try(coalesce(rule.value.destination.account, rule.value.destination.account_id), null)
 
-        # https://docs.aws.amazon.com/AmazonS3/latest/userguide/replication-walkthrough-5.html
         dynamic "metrics" {
-          for_each = try(rule.value.destination.metrics.status, "") == "Enabled" ? [1] : []
+          # Metrics are required if Replication Time Control is enabled, so automatically enable them
+          for_each = (
+            try(rule.value.destination.metrics.status, "") == "Enabled" ||
+            try(rule.value.destination.replication_time.status, "") == "Enabled"
+          ) ? [1] : []
 
           content {
             status = "Enabled"
             event_threshold {
-              # Minutes can only have 15 as a valid value.
-              minutes = 15
+              # Minutes can only have 15 as a valid value, but we allow it to be configured anyway
+              minutes = coalesce(try(rule.value.destination.metrics.event_threshold.minutes, null), 15)
             }
           }
         }
 
-        # This block is required when replication metrics are enabled.
+        # https://docs.aws.amazon.com/AmazonS3/latest/userguide/replication-walkthrough-5.html
         dynamic "replication_time" {
-          for_each = try(rule.value.destination.metrics.status, "") == "Enabled" ? [1] : []
+          for_each = (
+            # Preserving the old behavior of this module: if metrics are enabled,
+            # replication is automatically enabled unless explicitly disabled.
+            (try(rule.value.destination.metrics.status, "") == "Enabled" && !(try(rule.value.destination.replication_time.status, "") == "Disabled")) ||
+            try(rule.value.destination.replication_time.status, "") == "Enabled"
+          ) ? [1] : []
 
           content {
             status = "Enabled"
             time {
-              # Minutes can only have 15 as a valid value.
-              minutes = 15
+              # Minutes can only have 15 as a valid value, but we allow it to be configured anyway
+              minutes = coalesce(try(rule.value.destination.replication_time.time.minutes, null), 15)
             }
           }
         }
@@ -262,11 +291,14 @@ resource "aws_s3_bucket_replication_configuration" "default" {
       }
 
       dynamic "source_selection_criteria" {
-        for_each = try(rule.value.source_selection_criteria.sse_kms_encrypted_objects.enabled, null) == null ? [] : [rule.value.source_selection_criteria.sse_kms_encrypted_objects.enabled]
+        for_each = try(rule.value.source_selection_criteria, null) == null ? [] : [rule.value.source_selection_criteria]
 
         content {
+          replica_modifications {
+            status = try(source_selection_criteria.value.replica_modifications.status, "Disabled")
+          }
           sse_kms_encrypted_objects {
-            status = source_selection_criteria.value
+            status = try(source_selection_criteria.value.sse_kms_encrypted_objects.status, "Disabled")
           }
         }
       }
@@ -301,26 +333,29 @@ resource "aws_s3_bucket_replication_configuration" "default" {
 resource "aws_s3_bucket_object_lock_configuration" "default" {
   count = local.object_lock_enabled ? 1 : 0
 
-  bucket = join("", aws_s3_bucket.default.*.id)
+  bucket = local.bucket_id
 
   object_lock_enabled = "Enabled"
 
-  rule {
-    default_retention {
-      mode  = var.object_lock_configuration.mode
-      days  = var.object_lock_configuration.days
-      years = var.object_lock_configuration.years
+  dynamic "rule" {
+    for_each = var.object_lock_configuration != null ? [var.object_lock_configuration] : []
+    content {
+      default_retention {
+        mode  = rule.value.mode
+        days  = rule.value.days
+        years = rule.value.years
+      }
     }
   }
 }
 
 module "s3_user" {
   source  = "cloudposse/iam-s3-user/aws"
-  version = "1.1.0"
+  version = "1.2.0"
 
   enabled      = local.enabled && var.user_enabled
   s3_actions   = var.allowed_bucket_actions
-  s3_resources = ["${join("", aws_s3_bucket.default.*.arn)}/*", join("", aws_s3_bucket.default.*.arn)]
+  s3_resources = ["${join("", aws_s3_bucket.default[*].arn)}/*", one(aws_s3_bucket.default[*].arn)]
 
   create_iam_access_key = var.access_key_enabled
   ssm_enabled           = var.store_access_key_in_ssm
@@ -400,6 +435,28 @@ data "aws_iam_policy_document" "bucket_policy" {
   }
 
   dynamic "statement" {
+    for_each = var.minimum_tls_version != null ? toset([var.minimum_tls_version]) : toset([])
+
+    content {
+      sid       = "EnforceTLSVersion"
+      effect    = "Deny"
+      actions   = ["s3:*"]
+      resources = [local.bucket_arn, "${local.bucket_arn}/*"]
+
+      principals {
+        identifiers = ["*"]
+        type        = "*"
+      }
+
+      condition {
+        test     = "NumericLessThan"
+        values   = [statement.value]
+        variable = "s3:TlsVersion"
+      }
+    }
+  }
+
+  dynamic "statement" {
     for_each = length(var.s3_replication_source_roles) > 0 ? [1] : []
 
     content {
@@ -440,8 +497,8 @@ data "aws_iam_policy_document" "bucket_policy" {
       sid     = "AllowPrivilegedPrincipal[${statement.key}]" # add indices to Sid
       actions = var.privileged_principal_actions
       resources = distinct(flatten([
-        "arn:${local.partition}:s3:::${join("", aws_s3_bucket.default.*.id)}",
-        formatlist("arn:${local.partition}:s3:::${join("", aws_s3_bucket.default.*.id)}/%s*", values(statement.value)[0]),
+        "arn:${local.partition}:s3:::${local.bucket_id}",
+        formatlist("arn:${local.partition}:s3:::${local.bucket_id}/%s*", values(statement.value)[0]),
       ]))
       principals {
         type        = "AWS"
@@ -457,8 +514,8 @@ data "aws_iam_policy_document" "bucket_policy" {
       sid     = "AllowReadonlyPrincipal[${statement.key}]" # add indices to Sid
       actions = var.readonly_principal_actions
       resources = distinct(flatten([
-        "arn:${local.partition}:s3:::${join("", aws_s3_bucket.default.*.id)}",
-        "arn:${local.partition}:s3:::${join("", aws_s3_bucket.default.*.id)}/*",
+        "arn:${local.partition}:s3:::${local.bucket_id}",
+        "arn:${local.partition}:s3:::${local.bucket_id}/*",
       ]))
       principals {
         type        = "AWS"
@@ -466,6 +523,28 @@ data "aws_iam_policy_document" "bucket_policy" {
       }
     }
   }
+
+  dynamic "statement" {
+    for_each = length(var.source_ip_allow_list) > 0 ? [1] : []
+
+    content {
+      sid       = "AllowIPPrincipals"
+      effect    = "Deny"
+      actions   = ["s3:*"]
+      resources = [local.bucket_arn, "${local.bucket_arn}/*"]
+      principals {
+        identifiers = ["*"]
+        type        = "*"
+      }
+      condition {
+        test     = "NotIpAddress"
+        variable = "aws:SourceIp"
+        values   = var.source_ip_allow_list
+      }
+    }
+
+  }
+
 }
 
 locals {
@@ -483,24 +562,36 @@ locals {
     try([mod.outputs.cross_account_bucket_policies[data.aws_caller_identity.cross_account[0].account_id][local.bucket_name]], [])
   ]) : []
 
-  source_policy_documents = compact(concat(
-    [var.policy],
+  # Upstream's `policy` variable was removed; `aggregated_policy` now reads directly from
+  # `var.source_policy_documents`, so cross-account policies are appended here instead of
+  # shadowing that variable with a same-named local.
+  merged_source_policy_documents = concat(
     var.source_policy_documents,
     local.cross_account_bucket_policies
-  ))
+  )
 }
 
 data "aws_iam_policy_document" "aggregated_policy" {
   count = local.enabled ? 1 : 0
 
-  source_policy_documents   = data.aws_iam_policy_document.bucket_policy.*.json
-  override_policy_documents = local.source_policy_documents
+  source_policy_documents   = [one(data.aws_iam_policy_document.bucket_policy[*].json)]
+  override_policy_documents = local.merged_source_policy_documents
 }
 
 resource "aws_s3_bucket_policy" "default" {
-  count      = local.enabled && (var.allow_ssl_requests_only || var.allow_encrypted_uploads_only || length(var.s3_replication_source_roles) > 0 || length(var.privileged_principal_arns) > 0 || length(var.source_policy_documents) > 0 || length(local.cross_account_bucket_policies) > 0) ? 1 : 0
-  bucket     = join("", aws_s3_bucket.default.*.id)
-  policy     = join("", data.aws_iam_policy_document.aggregated_policy.*.json)
+  count = local.enabled && (
+    var.allow_ssl_requests_only ||
+    var.allow_encrypted_uploads_only ||
+    var.minimum_tls_version != null ||
+    length(var.s3_replication_source_roles) > 0 ||
+    length(var.privileged_principal_arns) > 0 ||
+    length(var.readonly_principal_arns) > 0 ||
+    length(var.source_ip_allow_list) > 0 ||
+    length(local.merged_source_policy_documents) > 0
+  ) ? 1 : 0
+
+  bucket     = local.bucket_id
+  policy     = one(data.aws_iam_policy_document.aggregated_policy[*].json)
   depends_on = [aws_s3_bucket_public_access_block.default]
 }
 
@@ -508,8 +599,9 @@ resource "aws_s3_bucket_policy" "default" {
 # https://www.terraform.io/docs/providers/aws/r/s3_bucket_public_access_block.html
 # for the nuances of the blocking options
 resource "aws_s3_bucket_public_access_block" "default" {
-  count  = module.this.enabled ? 1 : 0
-  bucket = join("", aws_s3_bucket.default.*.id)
+  count = module.this.enabled ? 1 : 0
+
+  bucket = local.bucket_id
 
   block_public_acls       = var.block_public_acls
   block_public_policy     = var.block_public_policy
@@ -519,8 +611,9 @@ resource "aws_s3_bucket_public_access_block" "default" {
 
 # Per https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html
 resource "aws_s3_bucket_ownership_controls" "default" {
-  count  = local.enabled ? 1 : 0
-  bucket = join("", aws_s3_bucket.default.*.id)
+  count = local.enabled ? 1 : 0
+
+  bucket = local.bucket_id
 
   rule {
     object_ownership = var.s3_object_ownership
@@ -530,8 +623,93 @@ resource "aws_s3_bucket_ownership_controls" "default" {
 
 # Workaround S3 eventual consistency for settings objects
 resource "time_sleep" "wait_for_aws_s3_bucket_settings" {
-  count            = local.enabled ? 1 : 0
+  count = local.enabled ? 1 : 0
+
   depends_on       = [aws_s3_bucket_public_access_block.default, aws_s3_bucket_policy.default]
   create_duration  = "30s"
   destroy_duration = "30s"
+}
+
+# S3 event Bucket Notifications 
+resource "aws_s3_bucket_notification" "bucket_notification" {
+  count  = var.event_notification_details.enabled ? 1 : 0
+  bucket = local.bucket_id
+
+  eventbridge = var.event_notification_details.eventbridge
+
+  dynamic "lambda_function" {
+    for_each = var.event_notification_details.lambda_list
+    content {
+      lambda_function_arn = lambda_function.value.lambda_function_arn
+      events              = lambda_function.value.events
+      filter_prefix       = lambda_function.value.filter_prefix
+      filter_suffix       = lambda_function.value.filter_suffix
+    }
+  }
+
+  dynamic "queue" {
+    for_each = var.event_notification_details.queue_list
+    content {
+      queue_arn     = queue.value.queue_arn
+      events        = queue.value.events
+      filter_prefix = queue.value.filter_prefix
+      filter_suffix = queue.value.filter_suffix
+    }
+  }
+
+  dynamic "topic" {
+    for_each = var.event_notification_details.topic_list
+    content {
+      topic_arn     = topic.value.topic_arn
+      events        = topic.value.events
+      filter_prefix = topic.value.filter_prefix
+      filter_suffix = topic.value.filter_suffix
+    }
+  }
+}
+
+# Intelligent-Tiering Configuration
+# https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/s3_bucket_intelligent_tiering_configuration
+resource "aws_s3_bucket_intelligent_tiering_configuration" "default" {
+  for_each = { for config in var.intelligent_tiering_configuration : config.name => config if local.enabled }
+
+  bucket = local.bucket_id
+  name   = each.value.name
+  status = each.value.status
+
+  dynamic "filter" {
+    for_each = each.value.filter != null ? [each.value.filter] : []
+    content {
+      prefix = filter.value.prefix
+      tags   = filter.value.tags
+    }
+  }
+
+  dynamic "tiering" {
+    for_each = each.value.tiering
+    content {
+      access_tier = tiering.value.access_tier
+      days        = tiering.value.days
+    }
+  }
+}
+
+# Directory Bucket
+# https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/s3_directory_bucket
+resource "aws_s3_directory_bucket" "default" {
+  count         = var.create_s3_directory_bucket ? 1 : 0
+  bucket        = local.directory_bucket_name
+  force_destroy = var.force_destroy
+
+  location {
+    name = var.availability_zone_id
+  }
+}
+
+resource "aws_s3_bucket_request_payment_configuration" "default" {
+  count = local.enabled && var.s3_request_payment_configuration.enabled ? 1 : 0
+
+  bucket                = local.bucket_id
+  expected_bucket_owner = var.s3_request_payment_configuration.expected_bucket_owner
+  payer                 = lower(var.s3_request_payment_configuration.payer) == "requester" ? "Requester" : "BucketOwner"
 }
