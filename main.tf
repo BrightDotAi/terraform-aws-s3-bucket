@@ -236,7 +236,7 @@ resource "aws_s3_bucket_replication_configuration" "default" {
         dynamic "encryption_configuration" {
           for_each = try(
             [rule.value.destination.encryption_configuration.replica_kms_key_id],
-            [compact(rule.value.destination.replica_kms_key_id)],
+            compact([try(rule.value.destination.replica_kms_key_id, "")]),
             []
           )
 
@@ -582,8 +582,11 @@ resource "aws_s3_bucket_policy" "default" {
   count = local.enabled && (
     var.allow_ssl_requests_only ||
     var.allow_encrypted_uploads_only ||
+    var.minimum_tls_version != null ||
     length(var.s3_replication_source_roles) > 0 ||
     length(var.privileged_principal_arns) > 0 ||
+    length(var.readonly_principal_arns) > 0 ||
+    length(var.source_ip_allow_list) > 0 ||
     length(local.merged_source_policy_documents) > 0
   ) ? 1 : 0
 
