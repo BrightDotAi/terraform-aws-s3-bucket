@@ -34,6 +34,10 @@ resource "aws_iam_policy" "replication" {
   tags = module.this.tags
 }
 
+data "aws_caller_identity" "current" {
+  count = local.replication_enabled ? 1 : 0
+}
+
 data "aws_iam_policy_document" "replication" {
   count = local.replication_enabled ? 1 : 0
 
@@ -66,6 +70,19 @@ data "aws_iam_policy_document" "replication" {
       [for rule in local.s3_replication_rules : "${rule.destination_bucket}/*" if try(length(rule.destination_bucket), 0) > 0],
       [for rule in local.s3_replication_rules : "${rule.destination.bucket}/*" if try(length(rule.destination.bucket), 0) > 0],
     ))
+
+    # See `s3_replication_require_same_account` description: S3's replication `Destination.Account`
+    # field does not itself verify bucket ownership, so this IAM condition is the actual enforcement
+    # point that prevents replicating into a bucket name squatted by an unrelated external account.
+    dynamic "condition" {
+      for_each = var.s3_replication_require_same_account ? [1] : []
+
+      content {
+        test     = "StringEquals"
+        variable = "s3:ResourceAccount"
+        values   = [data.aws_caller_identity.current[0].account_id]
+      }
+    }
   }
 }
 

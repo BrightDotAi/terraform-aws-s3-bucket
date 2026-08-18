@@ -200,6 +200,26 @@ variable "lifecycle_configuration_rules" {
 }
 # See lifecycle.tf for conversion of deprecated `lifecycle_rules` to `lifecycle_configuration_rules`
 
+variable "transition_default_minimum_object_size" {
+  type    = string
+  default = null
+  validation {
+    condition     = var.transition_default_minimum_object_size == null ? true : contains(["all_storage_classes_128K", "varies_by_storage_class"], var.transition_default_minimum_object_size)
+    error_message = "Must be null, or one of: all_storage_classes_128K, varies_by_storage_class."
+  }
+  description = <<-EOT
+  Explicitly pins the S3-side default minimum object size behavior for lifecycle transition rules
+  that don't define their own object-size filter. AWS changed the account-level default to
+  `all_storage_classes_128K` in September 2024; existing lifecycle configurations keep whatever
+  behavior they already had until modified. Left as `null` by default so this attribute stays
+  purely computed from whatever's already deployed for each bucket — every bucket has its own
+  independent history here, so a fixed default would silently change behavior for some buckets
+  while matching others. Only set this explicitly if you want to intentionally opt a bucket in or
+  out of the new default. See https://github.com/hashicorp/terraform-provider-aws/issues/41126 and
+  https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-transition-general-considerations.html.
+  EOT
+}
+
 
 variable "cors_configuration" {
   type = list(object({
@@ -257,6 +277,22 @@ variable "s3_replica_bucket_arn" {
     A single S3 bucket ARN to use for all replication rules.
     Note: The destination bucket can be specified in the replication rule itself
     (which allows for multiple destinations), in which case it will take precedence over this variable.
+    EOT
+}
+
+variable "s3_replication_require_same_account" {
+  type        = bool
+  default     = true
+  nullable    = false
+  description = <<-EOT
+    When `true` (the default), the replication role's IAM policy requires every replication
+    destination bucket to be owned by the same AWS account this module is being applied in
+    (via the `s3:ResourceAccount` condition key). This guards against replicating to a bucket
+    name that turned out to be squatted by an unrelated, external AWS account before the real
+    destination bucket was created — S3's replication `Destination.Account` field does NOT
+    provide this check itself (AWS explicitly documents that it does not verify bucket
+    ownership; it only affects replica object-ownership transfer), so this condition is the
+    actual enforcement point. Set to `false` only for intentional cross-account replication.
     EOT
 }
 
